@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "priyesh.omniroute-quota",
-  "name": "OmniRoute Quota",
-  "version": "1.2.0",
+  "name": "AI Quota",
+  "version": "2.0.0",
   "author": "Priyesh Bhawsar",
   "license": "MIT",
-  "description": "Live OmniRoute provider quota & usage HUD widget pinned to monitor DP-4.",
+  "description": "Live AI plan quota HUD (Copilot, Codex, Claude Code, Antigravity) read with this machine's signed-in CLI accounts, pinned to monitor DP-4.",
   "kinds": [
     "service",
     "overlay"
