@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
-"""Fetch AI plan quota telemetry with this machine's signed-in CLI accounts.
+"""Show AI plan limits from Omarchy's own agent usage collectors.
 
-Each provider is asked directly with the credentials its own CLI already
-stores: Claude Code, Codex, GitHub (Copilot) and the Antigravity CLI. Nothing
-is routed through a proxy, and the helper never refreshes or rewrites a CLI's
-credentials: an expired sign-in is reported so the CLI can renew it itself.
-No quota percentage is inferred: missing telemetry stays unavailable.
+Omarchy ships one collector per agent (`omarchy-agent-usage-<id>`), the same
+commands its agents panel reads. Each finds that agent's local sign-in
+(honouring Omarchy's agent-account selection), asks the provider for the
+account's plan limits, caches the answer, and handles rate limits and expired
+sign-ins. This helper only runs them with `--limits-only` and reshapes their
+records for the HUD: no credentials are read here and no provider is called
+directly. Missing telemetry stays unavailable; nothing is inferred.
+
+One fallback: when the Claude collector has no limits (Anthropic's usage
+endpoint readily rate-limits clients other than Claude Code), the numbers come
+from Claude Code itself: `claude -p /usage` is a local command that uses no
+tokens and saves no session.
 """
 
-import base64
 import json
-import math
 import os
-import shutil
+import re
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,6 +29,7 @@ HOME = Path(os.environ.get("HOME", "/tmp"))
 CONFIG_PATH = HOME / ".config/omarchy/omniroute-quota.json"
 STATE_DIR = HOME / ".local/state/omarchy/omniroute-quota"
 STATE_FILE = STATE_DIR / "state.json"
+OMARCHY_PATH = os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy"
 
 DEFAULT_CONFIG = {
     "refreshIntervalSeconds": 120,
@@ -35,33 +39,23 @@ DEFAULT_CONFIG = {
     "topMargin": 48,
     "rightMargin": 16,
 }
-# Provider usage endpoints are rate limited; background reads never go faster.
+# Collectors probe provider usage endpoints; background reads never go faster.
 MIN_REFRESH_SECONDS = 60
-# A real reading outlives transient failures (rate limits, outages) this long.
-STALE_LIMIT_SECONDS = 3600
-USER_AGENT = "Omarchy-AI-Quota-Widget/3.0"
-
-CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
+COLLECTOR_TIMEOUT = 90
+SOURCE = "omarchy-agent-usage"
 
 CLAUDE_SESSION_LABEL = "5-Hour Session Limit"
 CLAUDE_WEEKLY_LABEL = "Weekly Limit"
 CODEX_SESSION_LABEL = "5-Hour Session Window"
 CODEX_WEEKLY_LABEL = "Weekly Rolling Limit"
 
-
-class ProviderError(Exception):
-    """A provider could not be read. transient errors keep the last good data."""
-
-    def __init__(self, message, transient=False, retry_after=None):
-        super().__init__(message)
-        self.transient = transient
-        self.retry_after = retry_after  # Seconds the provider asked us to wait.
-        self.plan = None  # Known plan, kept on the card when the reading fails.
-
-
-class NotSignedIn(Exception):
-    """No local sign-in exists for a provider."""
+# HUD key -> Omarchy collector id.
+COLLECTORS = {
+    "copilot": "copilot",
+    "codex": "codex",
+    "claude": "claude",
+    "antigravityPro": "agy",
+}
 
 
 def load_config():
@@ -85,163 +79,69 @@ def refresh_interval(config):
 
 
 # --------------------------------------------------------------------------
-# Credential discovery: read-only, from each CLI's own store.
+# Running Omarchy's collectors.
 # --------------------------------------------------------------------------
 
 
-def account_home(provider, env_name, default):
-    """Resolve a CLI home: explicit env, Omarchy's selected account, then default."""
-    explicit = os.environ.get(env_name)
-    if explicit:
-        return Path(explicit).expanduser()
-    resolver = shutil.which("omarchy-agent-account-home")
-    if resolver:
-        try:
-            selected = subprocess.run(
-                [resolver, provider], capture_output=True, text=True, timeout=5
-            ).stdout.strip()
-            if selected:
-                return Path(selected).expanduser()
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return HOME / default
+def collector_command(agent_id):
+    name = f"omarchy-agent-usage-{agent_id}"
+    for directory in (Path(OMARCHY_PATH) / "bin", Path("/usr/bin")):
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
-def read_json(path):
+def collector_env():
+    env = dict(os.environ)
+    env["OMARCHY_PATH"] = OMARCHY_PATH
+    path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    extra = [str(Path(OMARCHY_PATH) / "bin"), str(HOME / ".local/bin")]
+    env["PATH"] = os.pathsep.join([*(p for p in extra if p not in path.split(os.pathsep)), path])
+    return env
+
+
+def failed(agent_id, message):
+    return {"id": agent_id, "collectorError": message, "limits": []}
+
+
+def run_collector(agent_id):
+    """The collector's record, or an error record in the same shape."""
+    command = collector_command(agent_id)
+    if not command:
+        return {"id": agent_id, "missingCollector": True, "limits": []}
     try:
-        return json.loads(Path(path).read_text())
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        raise ProviderError(f"Unreadable sign-in file {Path(path).name}")
-
-
-def claude_cli():
-    """The `claude` a terminal would run: Omarchy's account dispatcher first."""
-    dispatcher = HOME / ".local/state/omarchy/agent-accounts/bin/claude"
-    if dispatcher.is_file() and os.access(dispatcher, os.X_OK):
-        return str(dispatcher)
-    found = shutil.which("claude") or next(
-        (str(p) for p in (HOME / ".local/bin/claude", HOME / ".claude/local/claude") if p.is_file()), None
-    )
-    if not found:
-        raise NotSignedIn("Claude Code is not installed")
-    return found
-
-
-def claude_plan():
-    """The plan recorded with the local sign-in, read without touching tokens."""
+        completed = subprocess.run(
+            [command, "--limits-only"], capture_output=True, text=True,
+            timeout=COLLECTOR_TIMEOUT, env=collector_env(), stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return failed(agent_id, "Usage check timed out")
+    except OSError as error:
+        return failed(agent_id, f"Usage check failed ({error.strerror})")
     try:
-        data = read_json(account_home("claude", "CLAUDE_CONFIG_DIR", ".claude") / ".credentials.json")
-    except ProviderError:
-        return "Unknown"
-    subscription = ((data or {}).get("claudeAiOauth") or {}).get("subscriptionType")
-    return f"Claude {title(subscription)}" if subscription else "Unknown"
-
-
-def jwt_expiry(token):
-    try:
-        payload = token.split(".")[1]
-        payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload)).get("exp")
-    except Exception:
-        return None
-
-
-def codex_credentials():
-    data = read_json(account_home("codex", "CODEX_HOME", ".codex") / "auth.json") or {}
-    tokens = data.get("tokens") or {}
-    if not tokens.get("access_token"):
-        if data.get("OPENAI_API_KEY"):
-            raise NotSignedIn("API-key sign-in has no plan limits")
-        raise NotSignedIn("Not signed in to Codex")
-    expiry = jwt_expiry(tokens["access_token"])
-    if isinstance(expiry, (int, float)) and expiry <= time.time():
-        raise ProviderError("Sign-in expired · run codex to renew")
-    return tokens
-
-
-def copilot_token():
-    """Copilot's own editor sign-in first, then the GitHub CLI's account."""
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
-    for name in ("apps.json", "hosts.json"):
-        try:
-            data = read_json(config_home / "github-copilot" / name) or {}
-        except ProviderError:
-            continue
-        for host, entry in data.items():
-            if str(host).startswith("github.com") and isinstance(entry, dict) and entry.get("oauth_token"):
-                return entry["oauth_token"]
-    gh = shutil.which("gh")
-    if gh:
-        try:
-            token = subprocess.run(
-                [gh, "auth", "token", "--hostname", "github.com"],
-                capture_output=True, text=True, timeout=15,
-            ).stdout.strip()
-            if token:
-                return token
-        except (OSError, subprocess.SubprocessError):
-            pass
-    raise NotSignedIn("Not signed in to GitHub")
-
-
-def antigravity_cli():
-    agy = shutil.which("agy") or (str(HOME / ".local/bin/agy") if (HOME / ".local/bin/agy").is_file() else None)
-    token_file = HOME / ".gemini/antigravity-cli/antigravity-oauth-token"
-    if not agy or not token_file.is_file():
-        raise NotSignedIn("Not signed in to the Antigravity CLI")
-    try:
-        email = (read_json(token_file) or {}).get("id_token_email")
-    except ProviderError:
-        email = None
-    return agy, email
-
-
-# --------------------------------------------------------------------------
-# Shared formatting.
-# --------------------------------------------------------------------------
-
-
-def request_json(url, headers, timeout=20):
-    request = urllib.request.Request(
-        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **headers}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        if error.code in (401, 403):
-            raise ProviderError("Sign-in rejected · sign in to the CLI again")
-        if error.code == 429:
-            try:
-                retry_after = int(error.headers.get("Retry-After") or 0)
-            except (TypeError, ValueError):
-                retry_after = 0
-            raise ProviderError(
-                "Rate limited by provider", transient=True,
-                retry_after=max(retry_after, MIN_REFRESH_SECONDS * 5),
-            )
-        raise ProviderError(f"Provider returned HTTP {error.code}", transient=error.code >= 500)
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
-        raise ProviderError(f"Provider unreachable ({getattr(error, 'reason', error)})", transient=True)
+        record = json.loads(completed.stdout)
     except ValueError:
-        raise ProviderError("Provider returned invalid data", transient=True)
+        return failed(agent_id, "Usage check returned nothing")
+    return record if isinstance(record, dict) else failed(agent_id, "Usage check returned nothing")
 
 
-def clamp_percent(value):
+# --------------------------------------------------------------------------
+# Formatting.
+# --------------------------------------------------------------------------
+
+
+def remaining_percent(limit):
+    """Collectors report the used fraction (0..1); the HUD shows what is left."""
+    if not isinstance(limit, dict) or isinstance(limit.get("percent"), bool):
+        return None
     try:
-        number = float(value)
+        used = float(limit.get("percent"))
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(number):
+    if used != used or used in (float("inf"), float("-inf")):
         return None
-    return round(max(0.0, min(100.0, number)), 1)
-
-
-def remaining_from_used(used):
-    used = clamp_percent(used)
-    return None if used is None else clamp_percent(100 - used)
+    return round(max(0.0, min(100.0, (1.0 - used) * 100.0)), 1)
 
 
 def format_percent(value):
@@ -253,19 +153,13 @@ def format_percent(value):
 
 
 def parse_time(value):
-    if value in (None, "", 0):
+    if not value:
         return None
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc)
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
-
-
-def iso_time(value):
-    parsed = parse_time(value)
-    return parsed.isoformat() if parsed else None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def reset_text(reset_at):
@@ -290,8 +184,8 @@ def compact_reset_text(reset_at):
     return text.replace("Resets in ", "") if text.startswith("Resets in ") else text
 
 
-def quota_status(percent, available=True):
-    if not available or percent is None:
+def quota_status(percent):
+    if percent is None:
         return "unavailable"
     if percent <= 0:
         return "exhausted"
@@ -300,84 +194,99 @@ def quota_status(percent, available=True):
     return "active"
 
 
-def limit_window(percent, reset_at, label):
-    """A window from a remaining percentage; None percent means no telemetry."""
-    return {
-        "status": quota_status(percent),
-        "percent": percent if percent is not None else 0,
-        "label": label,
-        "text": (
-            f"{format_percent(percent)}% · {compact_reset_text(reset_at)}"
-            if percent is not None
-            else "Data unavailable"
-        ),
-        "resetIn": reset_text(reset_at) if percent is not None else "Reset unavailable",
-        "resetAt": iso_time(reset_at),
-    }
+# --------------------------------------------------------------------------
+# Reading collector records.
+# --------------------------------------------------------------------------
+
+SESSION_LABELS = {"session (5-hour)", "5h window"}
+WEEKLY_LABELS = {"weekly (7-day)"}
+
+
+def general_window(record, kind):
+    """The account-wide window of a kind. Model-scoped windows ("Opus Weekly",
+    "<model> Session") carry their own title and never stand in for it."""
+    labels = SESSION_LABELS if kind == "session" else WEEKLY_LABELS
+    title = "Session" if kind == "session" else "Weekly"
+    for limit in record.get("limits") or []:
+        if not isinstance(limit, dict):
+            continue
+        label = str(limit.get("label") or "").strip()
+        limit_title = str(limit.get("title") or "").strip()
+        if limit_title and limit_title not in (title, label):
+            continue
+        if label.lower() in labels or limit_title == title:
+            return limit
+    return None
+
+
+def problem(record):
+    """Why a record has no limits, and whether that means 'not signed in'."""
+    if record.get("missingCollector"):
+        return "Omarchy usage collector missing", True
+    if record.get("collectorError"):
+        return record["collectorError"], False
+    status = str(record.get("usageStatusText") or "").strip()
+    help_text = str(record.get("authHelpText") or "").strip()
+    signed_out = status.lower() in ("waiting for auth", "not signed in", "signed out")
+    message = status or help_text or "No plan limits reported"
+    return message[:90], signed_out
+
+
+def stale_note(record):
+    return " (last known)" if record.get("limitsStale") else ""
 
 
 def unavailable_window(label, message, status="unavailable"):
+    return {"status": status, "percent": 0, "label": label, "text": "Data unavailable", "resetIn": message}
+
+
+def limit_window(limit, label, stale=""):
+    percent = remaining_percent(limit)
+    if percent is None:
+        return unavailable_window(label, "Window not reported")
+    reset_at = limit.get("resetsAt")
     return {
-        "status": status,
-        "percent": 0,
+        "status": quota_status(percent),
+        "percent": percent,
         "label": label,
-        "text": "Data unavailable",
-        "resetIn": message,
+        "text": f"{format_percent(percent)}% · {compact_reset_text(reset_at)}{stale}",
+        "resetIn": reset_text(reset_at),
+        "resetAt": reset_at or None,
     }
 
 
-def title(value, default="Unknown"):
-    return str(value).replace("_", " ").title() if value else default
+def plan_name(prefix, record):
+    tier = str(record.get("tierLabel") or "").strip()
+    if not tier:
+        return "Unknown"
+    return tier if tier.lower().startswith(prefix.lower()) else f"{prefix} {tier}"
 
 
-# --------------------------------------------------------------------------
-# Providers: each returns the HUD block for its card.
-# --------------------------------------------------------------------------
-
-
-def unavailable_copilot(message="Provider quota unavailable", status="unavailable"):
+def build_windows(record, name, prefix, keys, labels):
+    plan = plan_name(prefix, record)
+    session = general_window(record, "session")
+    weekly = general_window(record, "weekly")
+    if remaining_percent(session) is None and remaining_percent(weekly) is None:
+        message, signed_out = problem(record)
+        status = "disabled" if signed_out else "unavailable"
+        return {
+            "name": name,
+            "plan": plan,
+            keys[0]: unavailable_window(labels[0], message, status),
+            keys[1]: unavailable_window(labels[1], message, status),
+        }, signed_out
+    stale = stale_note(record)
     return {
-        "name": "GitHub Copilot",
-        "plan": "Unknown",
-        "status": status,
-        "percent": 0,
-        "quotaText": "Data unavailable",
-        "detail": message,
-    }
-
-
-def unavailable_codex(message="Provider quota unavailable", status="unavailable"):
-    return {
-        "name": "OpenAI Codex",
-        "plan": "Unknown",
-        "fiveHour": unavailable_window(CODEX_SESSION_LABEL, message, status),
-        "weekly": unavailable_window(CODEX_WEEKLY_LABEL, message, status),
-    }
-
-
-def unavailable_claude(message="Provider quota unavailable", status="unavailable"):
-    return {
-        "name": "Claude Code",
-        "plan": "Unknown",
-        "session": unavailable_window(CLAUDE_SESSION_LABEL, message, status),
-        "weekly": unavailable_window(CLAUDE_WEEKLY_LABEL, message, status),
-    }
-
-
-def unavailable_antigravity(message="Provider quota unavailable", status="unavailable"):
-    return {
-        "account": "Active account",
-        "tier": "Unknown",
-        "status": status,
-        "percent": 0,
-        "quotaText": "Data unavailable",
-        "detail": message,
-        "models": [],
-    }
+        "name": name,
+        "plan": plan,
+        keys[0]: limit_window(session, labels[0], stale),
+        keys[1]: limit_window(weekly, labels[1], stale),
+    }, False
 
 
 RESET_FORMATS = ("%b %d, %I:%M%p", "%b %d, %I%p", "%b %d %I:%M%p", "%b %d")
 TIME_FORMATS = ("%I:%M%p", "%I%p")
+CLAUDE_LINE = r"^\s*{}\s*:\s*(?P<used>\d+(?:\.\d+)?)%\s*used(?:.*?\bresets\s+(?P<reset>[^()\n]+?)\s*(?:\((?P<zone>[^)]+)\))?)?\s*$"
 
 
 def parse_claude_reset(text, zone_name, now=None):
@@ -411,242 +320,160 @@ def parse_claude_reset(text, zone_name, now=None):
     return None
 
 
-CLAUDE_LINE = r"^\s*{}\s*:\s*(?P<used>\d+(?:\.\d+)?)%\s*used(?:.*?\bresets\s+(?P<reset>[^()\n]+?)\s*(?:\((?P<zone>[^)]+)\))?)?\s*$"
+def claude_report_limits(text):
+    """Collector-shaped limits from Claude Code's /usage report."""
+    limits = []
+    for label, headings in (
+        ("Session (5-hour)", (r"Current session",)),
+        # Model-scoped lines ("Current week (Opus)") never stand in for the overall one.
+        ("Weekly (7-day)", (r"Current week \(all models\)", r"Current week")),
+    ):
+        for heading in headings:
+            match = re.search(CLAUDE_LINE.format(heading), text, re.IGNORECASE | re.MULTILINE)
+            if match:
+                reset = parse_claude_reset((match.group("reset") or "").strip(), match.group("zone"))
+                limits.append({
+                    "label": label,
+                    "percent": max(0.0, min(1.0, float(match.group("used")) / 100.0)),
+                    "resetsAt": reset.isoformat() if reset else "",
+                })
+                break
+    return limits
 
 
-def claude_usage_window(text, *titles):
-    import re
-
-    for heading in titles:
-        match = re.search(CLAUDE_LINE.format(heading), text, re.IGNORECASE | re.MULTILINE)
-        if match:
-            reset = parse_claude_reset((match.group("reset") or "").strip(), match.group("zone"))
-            return remaining_from_used(match.group("used")), reset.isoformat() if reset else None
-    return None, None
-
-
-def build_claude(text, plan="Unknown"):
-    """Parse Claude Code's /usage report: the session and all-model weekly lines."""
-    if not isinstance(text, str):
-        return {**unavailable_claude(), "plan": plan}
-    session = claude_usage_window(text, r"Current session")
-    # Model-scoped weekly lines ("Current week (Opus)") never stand in for the overall one.
-    weekly = claude_usage_window(text, r"Current week \(all models\)", r"Current week")
-    if session[0] is None and weekly[0] is None:
-        first = next((line.strip() for line in text.splitlines() if line.strip()), "")
-        return {**unavailable_claude(first[:80] or "Claude usage unavailable"), "plan": plan}
-    return {
-        "name": "Claude Code",
-        "plan": plan,
-        "session": limit_window(*session, CLAUDE_SESSION_LABEL),
-        "weekly": limit_window(*weekly, CLAUDE_WEEKLY_LABEL),
-    }
+def claude_cli():
+    """The `claude` a terminal would run: Omarchy's account dispatcher first."""
+    dispatcher = HOME / ".local/state/omarchy/agent-accounts/bin/claude"
+    if dispatcher.is_file() and os.access(dispatcher, os.X_OK):
+        return str(dispatcher)
+    for candidate in (HOME / ".local/bin/claude", HOME / ".claude/local/claude", Path("/usr/bin/claude")):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
-def fetch_claude():
-    """Ask Claude Code itself: /usage is a local command that uses no tokens,
-    and the CLI renews its own sign-in when it needs to."""
+def claude_cli_limits():
     cli = claude_cli()
-    plan = claude_plan()
+    if not cli:
+        return []
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     try:
         completed = subprocess.run(
             [cli, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config"],
-            capture_output=True, text=True, timeout=60, cwd=STATE_DIR, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=COLLECTOR_TIMEOUT, cwd=STATE_DIR,
+            env=collector_env(), stdin=subprocess.DEVNULL,
         )
-    except subprocess.TimeoutExpired:
-        error = ProviderError("Claude Code timed out", transient=True)
-        error.plan = plan
-        raise error
-    except OSError as failure:
-        raise ProviderError(f"Claude Code failed ({failure.strerror})")
-    try:
         report = json.loads(completed.stdout)
-    except ValueError:
-        error = ProviderError("Claude Code returned no usage", transient=True)
-        error.plan = plan
-        raise error
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
     result = report.get("result") if isinstance(report, dict) else None
     if not isinstance(result, str) or report.get("is_error"):
-        error = ProviderError(str(result or "Claude usage unavailable").strip().splitlines()[0][:80])
-        error.plan = plan
-        raise error
-    if "Current session" not in result and "subscription" not in result.lower():
-        raise NotSignedIn(result.strip().splitlines()[0][:80] if result.strip() else "Not signed in to Claude Code")
-    return build_claude(result, plan)
+        return []
+    return claude_report_limits(result)
 
 
-def codex_window(rate_limit, seconds, fallback_key):
-    """Select a window by its length; position only when lengths are absent."""
-    windows = [rate_limit.get("primary_window"), rate_limit.get("secondary_window")]
-    window = next(
-        (w for w in windows if isinstance(w, dict) and w.get("limit_window_seconds") == seconds),
-        None,
-    )
-    if window is None:
-        candidate = rate_limit.get(fallback_key)
-        if isinstance(candidate, dict) and not candidate.get("limit_window_seconds"):
-            window = candidate
-    if not window:
-        return None, None
-    reset = window.get("reset_at")
-    if not reset and isinstance(window.get("reset_after_seconds"), (int, float)):
-        reset = time.time() + window["reset_after_seconds"]
-    return remaining_from_used(window.get("used_percent")), reset
+def with_claude_fallback(record):
+    if general_window(record, "session") or general_window(record, "weekly"):
+        return record
+    if record.get("usageStatusText") in ("Waiting for auth", "Sign-in expired") or record.get("missingCollector"):
+        return record
+    limits = claude_cli_limits()
+    return {**record, "limits": limits, "limitsStale": False, "limitsSource": "claude-cli"} if limits else record
 
 
-def build_codex(usage):
-    if not isinstance(usage, dict):
-        return unavailable_codex()
-    rate_limit = usage.get("rate_limit") or {}
-    return {
-        "name": "OpenAI Codex",
-        "plan": f"ChatGPT {title(usage.get('plan_type'))}",
-        "fiveHour": limit_window(*codex_window(rate_limit, 18000, "primary_window"), CODEX_SESSION_LABEL),
-        "weekly": limit_window(*codex_window(rate_limit, 604800, "secondary_window"), CODEX_WEEKLY_LABEL),
-    }
+def build_claude(record):
+    return build_windows(record, "Claude Code", "Claude", ("session", "weekly"), (CLAUDE_SESSION_LABEL, CLAUDE_WEEKLY_LABEL))
 
 
-def fetch_codex():
-    tokens = codex_credentials()
-    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
-    if tokens.get("account_id"):
-        headers["ChatGPT-Account-Id"] = tokens["account_id"]
-    return build_codex(request_json(CODEX_USAGE_URL, headers))
+def build_codex(record):
+    return build_windows(record, "OpenAI Codex", "ChatGPT", ("fiveHour", "weekly"), (CODEX_SESSION_LABEL, CODEX_WEEKLY_LABEL))
 
 
-COPILOT_PLANS = {
-    "free_limited_copilot": "Copilot Free",
-    "copilot_for_business_seat": "Copilot Business",
-    "copilot_enterprise_seat": "Copilot Enterprise",
-}
-
-
-def copilot_snapshot_percent(snapshot):
-    if not isinstance(snapshot, dict):
-        return None
-    if snapshot.get("unlimited") is True:
-        return 100.0
-    percent = clamp_percent(snapshot.get("percent_remaining"))
-    if percent is not None:
-        return percent
-    try:
-        entitlement = float(snapshot.get("entitlement"))
-        if entitlement > 0:
-            return clamp_percent(float(snapshot.get("remaining")) / entitlement * 100)
-    except (TypeError, ValueError):
-        pass
-    return None
-
-
-def build_copilot(user):
-    if not isinstance(user, dict):
-        return unavailable_copilot()
-    sku = user.get("access_type_sku")
-    plan = COPILOT_PLANS.get(sku) or f"Copilot {title(user.get('copilot_plan'), 'Unknown')}"
-    snapshots = user.get("quota_snapshots") or {}
-    premium = snapshots.get("premium_interactions")
-    # Plans without a premium allowance (Copilot Free) are limited by chat instead.
-    has_premium = isinstance(premium, dict) and (
-        premium.get("unlimited") is True or premium.get("has_quota") is not False
-    )
-    label, snapshot = ("premium requests", premium) if has_premium else ("chat messages", snapshots.get("chat"))
-    percent = copilot_snapshot_percent(snapshot)
-    if percent is None:
-        return {**unavailable_copilot("Copilot quota unavailable"), "plan": plan}
-    reset_at = user.get("quota_reset_date_utc") or user.get("quota_reset_date")
-    unlimited = snapshot.get("unlimited") is True
+def build_copilot(record):
+    plan = plan_name("Copilot", record)
+    allowance = next((l for l in record.get("limits") or [] if remaining_percent(l) is not None), None)
+    if allowance is None:
+        message, signed_out = problem(record)
+        # Signed in, nothing went wrong, and no meter: the plan has no premium
+        # allowance (Copilot Free), which is not a failure.
+        no_allowance = message == "No plan limits reported" and bool(record.get("tierLabel"))
+        if no_allowance:
+            message = "No premium allowance on this plan"
+        return {
+            "name": "GitHub Copilot",
+            "plan": plan,
+            "status": "disabled" if signed_out or no_allowance else "unavailable",
+            "percent": 0,
+            "quotaText": "Data unavailable",
+            "detail": message,
+        }, signed_out
+    percent = remaining_percent(allowance)
     return {
         "name": "GitHub Copilot",
         "plan": plan,
         "status": quota_status(percent),
         "percent": percent,
-        "quotaText": "Unlimited" if unlimited else f"{format_percent(percent)}% Available",
-        "detail": f"{label.capitalize()} · {reset_text(reset_at)}" if not unlimited else label.capitalize(),
-    }
+        "quotaText": f"{format_percent(percent)}% Available",
+        "detail": f"{allowance.get('label') or 'Allowance'} · {reset_text(allowance.get('resetsAt'))}{stale_note(record)}",
+    }, False
 
 
-def fetch_copilot():
-    token = copilot_token()
-    return build_copilot(request_json(COPILOT_USER_URL, {"Authorization": f"token {token}"}))
-
-
-def build_antigravity(usage, account="Active account"):
-    groups = ((usage or {}).get("command") or {}).get("data", {}).get("groups") if isinstance(usage, dict) else None
-    if not groups:
-        message = (usage or {}).get("response") if isinstance(usage, dict) else None
-        data = unavailable_antigravity(str(message or "Gemini quota unavailable").strip()[:80])
-        data["account"] = account
-        return data
+def build_antigravity(record):
+    account = str(record.get("accountName") or "").strip() or "Active account"
+    tier = str(record.get("tierLabel") or "").strip() or "Gemini"
     windows = []
-    for group in groups:
-        for bucket in (group or {}).get("buckets") or []:
-            if not isinstance(bucket, dict):
-                continue
-            fraction = bucket.get("remaining_fraction")
-            percent = clamp_percent(fraction * 100) if isinstance(fraction, (int, float)) else None
-            if percent is None:
-                continue
-            windows.append(
-                {
-                    "name": str(bucket.get("name") or bucket.get("id") or "Limit"),
-                    "window": str(bucket.get("window") or ""),
-                    "group": str(group.get("name") or "Models"),
-                    "percent": percent,
-                    "status": quota_status(percent),
-                    "detail": reset_text(bucket.get("reset_time")),
-                    "resetAt": bucket.get("reset_time"),
-                    "icon": "󰊭",
-                }
-            )
+    for kind in ("session", "weekly"):
+        limit = general_window(record, kind)
+        percent = remaining_percent(limit)
+        if percent is not None:
+            windows.append((kind, limit, percent))
     if not windows:
-        data = unavailable_antigravity("Gemini quota unavailable")
-        data["account"] = account
-        return data
+        message, signed_out = problem(record)
+        return {
+            "account": account,
+            "tier": tier,
+            "status": "disabled" if signed_out else "unavailable",
+            "percent": 0,
+            "quotaText": "Data unavailable",
+            "detail": message,
+            "models": [],
+        }, signed_out
     # The tightest window is the one that stops work; show it and when it resets.
-    tightest = min(windows, key=lambda item: (item["percent"], parse_time(item["resetAt"]) or datetime.max.replace(tzinfo=timezone.utc)))
-    short = {"weekly": "wk"}
-    ordered = sorted(windows, key=lambda w: w["window"] != "5h")
-    summary = " · ".join(
-        f"{short.get(w['window'], w['window'] or w['name'])} {format_percent(w['percent'])}%" for w in ordered
-    )
+    _, tightest, percent = min(windows, key=lambda item: item[2])
+    short = {"session": "5h", "weekly": "wk"}
+    summary = " · ".join(f"{short[kind]} {format_percent(p)}%" for kind, _, p in windows)
     return {
         "account": account,
-        "tier": windows[0]["group"],
-        "status": tightest["status"],
-        "percent": tightest["percent"],
-        "quotaText": f"{format_percent(tightest['percent'])}% Available",
-        "detail": f"{summary} · {compact_reset_text(tightest['resetAt'])}",
-        "models": windows,
-    }
+        "tier": tier,
+        "status": quota_status(percent),
+        "percent": percent,
+        "quotaText": f"{format_percent(percent)}% Available",
+        "detail": f"{summary} · {compact_reset_text(tightest.get('resetsAt'))}{stale_note(record)}",
+        "models": [
+            {
+                "name": str(limit.get("label") or kind),
+                "percent": p,
+                "status": quota_status(p),
+                "detail": reset_text(limit.get("resetsAt")),
+                "resetAt": limit.get("resetsAt"),
+            }
+            for kind, limit, p in windows
+        ],
+    }, False
 
 
-def fetch_antigravity():
-    agy, email = antigravity_cli()
-    try:
-        completed = subprocess.run(
-            [agy, "usage", "--json"], capture_output=True, text=True, timeout=60,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
-        raise ProviderError("Antigravity CLI timed out", transient=True)
-    except OSError as error:
-        raise ProviderError(f"Antigravity CLI failed ({error.strerror})")
-    try:
-        usage = json.loads(completed.stdout)
-    except ValueError:
-        raise ProviderError("Antigravity CLI returned no usage", transient=True)
-    if usage.get("status") not in (None, "SUCCESS"):
-        raise ProviderError(str(usage.get("response") or usage.get("status")).strip()[:80])
-    return build_antigravity(usage, email or "Active account")
-
-
-PROVIDERS = {
-    "copilot": (fetch_copilot, unavailable_copilot),
-    "codex": (fetch_codex, unavailable_codex),
-    "claude": (fetch_claude, unavailable_claude),
-    "antigravityPro": (fetch_antigravity, unavailable_antigravity),
+BUILDERS = {
+    "copilot": build_copilot,
+    "codex": build_codex,
+    "claude": build_claude,
+    "antigravityPro": build_antigravity,
 }
+
+
+def unavailable(block):
+    """True when every part of a card failed to read (disabled is not failure)."""
+    parts = [block] if "status" in block else [v for v in block.values() if isinstance(v, dict)]
+    return bool(parts) and all(part.get("status") == "unavailable" for part in parts)
 
 
 # --------------------------------------------------------------------------
@@ -669,21 +496,15 @@ def read_state():
         return None
 
 
-def run_provider(key, waiting_until=0):
-    fetch, unavailable = PROVIDERS[key]
+def collect(key):
+    record = run_collector(COLLECTORS[key])
+    if key == "claude":
+        record = with_claude_fallback(record)
     try:
-        if time.time() < waiting_until:
-            raise ProviderError("Rate limited by provider", transient=True)
-        return key, {**fetch(), "readAt": int(time.time())}, None, True
-    except NotSignedIn as error:
-        return key, unavailable(str(error), status="disabled"), None, False
-    except ProviderError as error:
-        block = unavailable(str(error))
-        if error.plan:
-            block["plan"] = error.plan
-        return key, block, error, True
-    except Exception as error:  # A provider's format change must not hide the others.
-        return key, unavailable("Provider quota unavailable"), ProviderError(str(error)), True
+        block, signed_out = BUILDERS[key](record)
+    except Exception:  # A record format change must not hide the other cards.
+        block, signed_out = BUILDERS[key](failed(COLLECTORS[key], "Unreadable usage record"))
+    return key, block, signed_out
 
 
 def fetch_data(live_refresh=False):
@@ -692,7 +513,7 @@ def fetch_data(live_refresh=False):
     if (
         not live_refresh
         and previous
-        and previous.get("source") == "local-sign-in"
+        and previous.get("source") == SOURCE
         and time.time() - float(previous.get("lastUpdated") or 0) < refresh_interval(config)
     ):
         return previous
@@ -700,42 +521,29 @@ def fetch_data(live_refresh=False):
     result = {
         "status": "ok",
         "lastUpdated": int(time.time()),
-        "source": "local-sign-in",
+        "source": SOURCE,
         "liveRefresh": bool(live_refresh),
         "totalActive": 0,
         "error": None,
     }
-    ours = previous if (previous or {}).get("source") == "local-sign-in" else {}
-    backoff = {
-        key: until for key, until in (ours.get("backoffUntil") or {}).items()
-        if isinstance(until, (int, float)) and until > time.time()
-    }
-    failures = []
-    with ThreadPoolExecutor(max_workers=len(PROVIDERS)) as pool:
-        readings = pool.map(run_provider, PROVIDERS, [backoff.get(key, 0) for key in PROVIDERS])
-        for key, block, error, signed_in in readings:
-            result["totalActive"] += int(signed_in)
-            if error is not None:
-                failures.append(key)
-                if error.retry_after:
-                    backoff[key] = int(time.time() + error.retry_after)
-                prior = ours.get(key)
-                read_at = prior.get("readAt") if isinstance(prior, dict) else None
-                if error.transient and isinstance(read_at, (int, float)) and time.time() - read_at < STALE_LIMIT_SECONDS:
-                    # Keep the last real reading through a blip, marked as such.
-                    block = {**prior, "stale": True, "staleReason": str(error)}
+    missing = []
+    with ThreadPoolExecutor(max_workers=len(COLLECTORS)) as pool:
+        for key, block, signed_out in pool.map(collect, COLLECTORS):
             result[key] = block
-    result["backoffUntil"] = backoff
-    if failures:
-        result["status"] = "partial" if len(failures) < result["totalActive"] else "error"
-        result["error"] = "Unavailable: " + ", ".join(failures)
+            if not signed_out:
+                result["totalActive"] += 1
+                if unavailable(block):
+                    missing.append(key)
+    if missing:
+        result["status"] = "partial" if len(missing) < result["totalActive"] else "error"
+        result["error"] = "Unavailable: " + ", ".join(missing)
     save_state(result)
     return result
 
 
 def get_state():
     state = read_state()
-    if state and state.get("source") == "local-sign-in":
+    if state and state.get("source") == SOURCE:
         return state
     return fetch_data(live_refresh=False)
 

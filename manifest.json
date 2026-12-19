@@ -5,7 +5,7 @@
   "version": "2.0.0",
   "author": "Priyesh Bhawsar",
   "license": "MIT",
-  "description": "Live AI plan quota HUD (Copilot, Codex, Claude Code, Antigravity) read with this machine's signed-in CLI accounts, pinned to monitor DP-4.",
+  "description": "Live AI plan limits HUD (Copilot, Codex, Claude Code, Antigravity) from Omarchy's agent usage collectors, pinned to monitor DP-4.",
   "kinds": [
     "service",
     "overlay"
