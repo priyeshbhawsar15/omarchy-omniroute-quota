@@ -169,7 +169,7 @@ PanelWindow {
     clip: true
 
     Behavior on x {
-      NumberAnimation { duration: 320; easing.type: Easing.OutCubic }
+      NumberAnimation { duration: g.duration(320); easing.type: Easing.OutCubic }
     }
 
     MouseArea {
@@ -272,7 +272,7 @@ PanelWindow {
     z: 90
 
     Behavior on opacity {
-      NumberAnimation { duration: 200 }
+      NumberAnimation { duration: g.duration(200) }
     }
   }
 }

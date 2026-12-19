@@ -13,13 +13,13 @@ QtObject {
     readonly property color warning: Commons.Color.warning
     readonly property color accent: Commons.Color.bar && Commons.Color.bar.active ? Commons.Color.bar.active : Commons.Color.accent
 
-    readonly property color card: Qt.rgba(bg.r, bg.g, bg.b, 0.46)
+    readonly property color card: Qt.rgba(bg.r, bg.g, bg.b, 0.58)
     readonly property color cardBorder: Qt.rgba(fg.r, fg.g, fg.b, 0.12)
     readonly property color panel: Qt.rgba(fg.r, fg.g, fg.b, 0.06)
     readonly property color panelHover: Qt.rgba(fg.r, fg.g, fg.b, 0.11)
     readonly property color panelBorder: Qt.rgba(fg.r, fg.g, fg.b, 0.08)
     readonly property color track: Qt.rgba(fg.r, fg.g, fg.b, 0.12)
-    readonly property color quiet: Qt.rgba(fg.r, fg.g, fg.b, 0.62)
+    readonly property color quiet: Qt.rgba(fg.r, fg.g, fg.b, 0.72)
     readonly property color accentSoft: Qt.rgba(accent.r, accent.g, accent.b, 0.20)
     readonly property color accentLine: Qt.rgba(accent.r, accent.g, accent.b, 0.55)
 

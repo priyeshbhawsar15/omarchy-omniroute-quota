@@ -17,7 +17,7 @@ One fallback: Anthropic's usage endpoint readily rate-limits clients other than 
 
 ## Look
 
-A glass card titled "Agent limits" (see the Home Assistant widget's `DESIGN.md`; `Glass.qml` is shared): Aether background at 46% alpha over compositor blur. Four provider cards in two columns. Each shows the provider, its plan, a ring for what is left of the short (5-hour) window with its reset time, and a bar for what is left of the week with its reset. Rings and bars turn to the warning colour at 10% left and the urgent colour when exhausted; numbers kept from an earlier check say "last known". A provider that is not signed in is dimmed with the reason underneath.
+A glass card titled "Agent limits" (see the Home Assistant widget's `DESIGN.md`; `Glass.qml` is shared): Aether background at 58% alpha over compositor blur. Four provider cards in two columns. Each shows the provider, its plan, a ring for what is left of the short (5-hour) window with its reset time, and a bar for what is left of the week with its reset. Rings and bars turn to the warning colour at 10% left and the urgent colour when exhausted; numbers kept from an earlier check say "last known". A provider that is not signed in is dimmed with the reason underneath.
 
 ## Behaviour
 
