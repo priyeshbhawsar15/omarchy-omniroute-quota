@@ -17,7 +17,7 @@ One fallback: Anthropic's usage endpoint readily rate-limits clients other than 
 
 ## Look
 
-A glass card titled "Agent limits" (see the Home Assistant widget's `DESIGN.md`; `Glass.qml` is shared): Aether background at 58% alpha over compositor blur. Four provider cards in two columns. Each shows the provider, its plan, a ring for what is left of the short (5-hour) window with its reset time, and a bar for what is left of the week with its reset. Rings and bars turn to the warning colour at 10% left and the urgent colour when exhausted; numbers kept from an earlier check say "last known". A provider that is not signed in is dimmed with the reason underneath.
+A glass card titled "Agent limits" (see the Home Assistant widget's `DESIGN.md`; `Glass.qml` is shared): Aether background at 58% alpha over compositor blur. The subtitle says "Showing % left" so the numbers are never read as used. One full-width panel per provider, stacked: the provider and its plan, then one line per limit window ("5-hour", "Weekly" or "Monthly") with when it resets on the left and "N% left" on the right, and below it a bar that is full when the window is untouched and shrinks as it is used. Bars and their numbers turn to the warning colour at 10% left and the urgent colour when exhausted; numbers kept from an earlier check say "last known". A provider that is not signed in is dimmed with the reason underneath. The card is about 631px tall with four providers; the Home Assistant card's default top (703) leaves the 16px gutter below it.
 
 ## Behaviour
 
@@ -33,3 +33,7 @@ A glass card titled "Agent limits" (see the Home Assistant widget's `DESIGN.md`;
 ## License
 
 MIT
+
+## Staying clickable over a video wallpaper
+
+While a video wallpaper plays, Omarchy shows a transparent full-screen `omarchy-background` window on the same bottom layer as the desktop widgets, to catch desktop double-clicks. Hyprland stacks windows in a layer by the order they appear, so whenever that catcher appears after the widget it sits on top and swallows every click. `StayClickable.qml` watches Hyprland's `openlayer>>omarchy-background` event and, 150ms later, moves the widget to the background layer for 80ms and back, which puts it on top of the bottom layer again. Pinned widgets are on the overlay layer and are unaffected. `StayClickable.qml` is identical in all six desktop widgets.
