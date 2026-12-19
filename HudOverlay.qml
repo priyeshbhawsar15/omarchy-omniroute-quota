@@ -79,52 +79,65 @@ PanelWindow {
     }
   }
 
-  component LimitWindow: ColumnLayout {
-    id: limitWindow
-
-    property var windowData: null
-    property color accent
-
-    readonly property color statusColor: windowData && windowData.status === "exhausted" ? Commons.Color.urgent : accent
-
-    Layout.fillWidth: true
-    spacing: 2
-
-    RowLayout {
-      Layout.fillWidth: true
-      Text {
-        text: limitWindow.windowData ? String(limitWindow.windowData.label || "") : ""
-        color: Commons.Color.muted
-        font.family: Commons.Style.font.family
-        font.pixelSize: Commons.Style.font.caption
-        Layout.fillWidth: true
-        elide: Text.ElideRight
-      }
-      Text {
-        text: limitWindow.windowData ? String(limitWindow.windowData.text || "") : ""
-        color: limitWindow.statusColor
-        font.family: Commons.Style.font.family
-        font.pixelSize: Commons.Style.font.caption
-        font.weight: Font.Bold
-      }
+  // ---- Collector records -> one shape per card -------------------------
+  function win(w, label) {
+    if (!w) return null
+    let live = w.status !== "unavailable" && w.status !== "disabled"
+    let text = String(w.text || "")
+    let parts = text.split(" · ")
+    return {
+      label: label,
+      percent: live ? Number(w.percent) : null,
+      status: w.status,
+      reset: live ? String(w.resetIn || "").replace(/^Resets /, "resets ") : "",
+      short: live && parts.length > 1 ? parts[1].replace(" (last known)", "") : "",
+      stale: text.indexOf("last known") >= 0
     }
-
-    Rectangle {
-      Layout.fillWidth: true
-      height: 4
-      radius: 2
-      color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.10)
-      clip: true
-
-      Rectangle {
-        anchors.left: parent.left
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        width: Math.max(4, parent.width * (limitWindow.windowData ? (Number(limitWindow.windowData.percent) / 100) : 0))
-        radius: 2
-        color: limitWindow.statusColor
-      }
+  }
+  function shortWindow(w) { return w ? Object.assign({}, w, {reset: w.short}) : null }
+  readonly property var svc: pluginService
+  readonly property var providers: {
+    let s = svc || {}
+    let out = []
+    let cp = s.copilotData || {}
+    let cpLive = cp.status && cp.status !== "disabled" && cp.status !== "unavailable"
+    out.push({
+      name: "Copilot", glyph: "󰊤", plan: String(cp.plan || "").replace(/^Copilot /, ""),
+      signedIn: !!cpLive, note: String(cp.detail || "Not signed in"),
+      primary: cpLive ? {label: "month", percent: Number(cp.percent), status: cp.status,
+                         reset: String(cp.detail || "").split(" · ").slice(1).join(" · "), stale: String(cp.detail || "").indexOf("last known") >= 0} : null,
+      secondary: null, tip: String(cp.detail || "")
+    })
+    let cx = s.codexData || {}
+    let cxPrimary = win(cx.fiveHour, "5 hours")
+    out.push({
+      name: "Codex", glyph: "󰚩", plan: String(cx.plan || "").replace(/^ChatGPT /, ""),
+      signedIn: !!(cxPrimary && cxPrimary.percent !== null), note: cx.fiveHour ? String(cx.fiveHour.resetIn || "Not signed in") : "Not signed in",
+      primary: cxPrimary, secondary: shortWindow(win(cx.weekly, "Weekly")), tip: ""
+    })
+    let cl = s.claudeData || {}
+    let clPrimary = win(cl.session, "5 hours")
+    out.push({
+      name: "Claude", glyph: "󰧑", plan: String(cl.plan || "").replace(/^Claude /, ""),
+      signedIn: !!(clPrimary && clPrimary.percent !== null), note: cl.session ? String(cl.session.resetIn || "Not signed in") : "Not signed in",
+      primary: clPrimary, secondary: shortWindow(win(cl.weekly, "Weekly")), tip: ""
+    })
+    let ag = s.antigravityProData || {}
+    let models = ag.models || []
+    let session = models.find(m => !/week/i.test(m.name || ""))
+    let weekly = models.find(m => /week/i.test(m.name || ""))
+    function agWin(m, label) {
+      if (!m) return null
+      let reset = String(m.detail || "").replace(/^Resets /, "resets ")
+      return {label: label, percent: Number(m.percent), status: m.status, reset: reset, short: reset.replace(/^resets in /, ""), stale: false}
     }
+    out.push({
+      name: "Gemini", glyph: "󰊭", plan: String(ag.tier || "") === "Gemini" ? "" : String(ag.tier || ""),
+      signedIn: !!session, note: String(ag.detail || "Not signed in"),
+      primary: agWin(session, "5 hours"), secondary: shortWindow(agWin(weekly, "Weekly")),
+      tip: ag.account ? "Antigravity · " + ag.account : ""
+    })
+    return out
   }
 
   // Edge Trigger Sensor
@@ -141,16 +154,18 @@ PanelWindow {
     onExited: hudWindow.requestHide()
   }
 
+  Glass { id: g }
+
   Rectangle {
     id: hudFrame
     width: hudWindow.cardWidth
-    implicitHeight: mainCol.implicitHeight + Commons.Style.space(28)
+    implicitHeight: mainCol.implicitHeight + 2 * g.pad
     anchors.top: parent.top
     x: hudWindow.isRevealed ? 0 : (parent.width - hudWindow.edgeRevealSize)
-    radius: Commons.Style.space(12)
-    color: Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 0.88)
+    radius: g.radius
+    color: g.card
     border.width: 1
-    border.color: Qt.rgba(hudWindow.themeAccent.r, hudWindow.themeAccent.g, hudWindow.themeAccent.b, 0.25)
+    border.color: g.cardBorder
     clip: true
 
     Behavior on x {
@@ -168,566 +183,79 @@ PanelWindow {
 
     ColumnLayout {
       id: mainCol
-      anchors.top: parent.top
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.margins: Commons.Style.space(14)
-      spacing: Commons.Style.space(12)
+      x: g.pad; y: g.pad
+      width: parent.width - 2 * g.pad
+      spacing: 12
 
-      // Header
       RowLayout {
         Layout.fillWidth: true
-        spacing: Commons.Style.space(8)
-
-        Text {
-          text: "󰚩"
-          color: hudWindow.themeAccent
-          font.family: Commons.Style.font.family
-          font.pixelSize: Commons.Style.font.title
+        spacing: 8
+        Rectangle {
+          Layout.preferredWidth: 34; Layout.preferredHeight: 34
+          radius: 17
+          color: g.accentSoft
+          Txt { anchors.centerIn: parent; text: "󱙺"; font.pixelSize: 17; color: g.accent }
         }
-
         ColumnLayout {
           Layout.fillWidth: true
-          spacing: 1
-
-          Text {
-            text: "AI Quota Telemetry"
-            color: Commons.Color.foreground
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.body
-            font.weight: Font.Bold
-            elide: Text.ElideRight
+          spacing: 0
+          Txt { Layout.fillWidth: true; text: "Agent limits"; font.pixelSize: g.title; font.weight: Font.Bold }
+          Txt {
             Layout.fillWidth: true
+            text: (hudWindow.svc ? hudWindow.svc.totalActive + " signed in" : "Reading…")
+              + (hudWindow.svc && hudWindow.svc.lastUpdatedText ? " · " + hudWindow.svc.lastUpdatedText.slice(0, 5) : "")
+            font.pixelSize: g.caption
+            color: g.quiet
           }
+        }
+        IconButton {
+          icon: "󰑐"
+          tip: "Check every agent now"
+          onClicked: if (hudWindow.svc && typeof hudWindow.svc.refresh === "function") hudWindow.svc.refresh(true)
+        }
+        IconButton {
+          icon: hudWindow.autohideEnabled ? "󰘖" : "󱊒"
+          checked: hudWindow.autohideEnabled
+          tip: "Auto-hide at the right edge"
+          onClicked: if (hudWindow.svc) hudWindow.svc.toggleAutohide()
+        }
+        IconButton {
+          icon: hudWindow.isPinned ? "󰐃" : "󰤱"
+          checked: hudWindow.isPinned
+          tip: "Pin above applications"
+          onClicked: if (hudWindow.svc) hudWindow.svc.togglePin()
+        }
+      }
 
-          Text {
-            text: hudWindow.pluginService ? (hudWindow.pluginService.totalActive + " signed-in providers") : "Connecting…"
-            color: Commons.Color.muted
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.caption
-            elide: Text.ElideRight
+      GridLayout {
+        Layout.fillWidth: true
+        columns: 2
+        columnSpacing: 12
+        rowSpacing: 12
+        Repeater {
+          model: hudWindow.providers
+          ProviderCard {
+            required property var modelData
             Layout.fillWidth: true
-          }
-        }
-
-        Rectangle {
-          width: Commons.Style.space(28)
-          height: Commons.Style.space(28)
-          radius: Commons.Style.space(14)
-          color: refreshHover.hovered ? Qt.rgba(hudWindow.themeAccent.r, hudWindow.themeAccent.g, hudWindow.themeAccent.b, 0.25) : Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.08)
-
-          Text {
-            anchors.centerIn: parent
-            text: "󰑐"
-            color: refreshHover.hovered ? hudWindow.themeAccent : Commons.Color.foreground
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.bodySmall
-          }
-
-          HoverHandler { id: refreshHover }
-          TapHandler {
-            onTapped: {
-              if (hudWindow.pluginService && typeof hudWindow.pluginService.refresh === "function") {
-                hudWindow.pluginService.refresh(true)
-              }
-            }
-          }
-        }
-
-        // AUTO-HIDE TOGGLE BUTTON
-        Rectangle {
-          width: 28
-          height: 28
-          radius: 6
-          color: hudWindow.autohideEnabled
-            ? Qt.rgba(hudWindow.themeAccent.r, hudWindow.themeAccent.g, hudWindow.themeAccent.b, 0.25)
-            : (autohideHover.containsMouse ? Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.12) : "transparent")
-          border.width: 1
-          border.color: hudWindow.autohideEnabled
-            ? hudWindow.themeAccent : Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.18)
-
-          Text {
-            anchors.centerIn: parent
-            text: hudWindow.autohideEnabled ? "󰘖" : "󱊒"
-            color: hudWindow.autohideEnabled ? hudWindow.themeAccent : Commons.Color.foreground
-            font.family: Commons.Style.font.family
-            font.pixelSize: 14
-          }
-
-          MouseArea {
-            id: autohideHover
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              if (hudWindow.pluginService) hudWindow.pluginService.toggleAutohide()
-            }
-          }
-        }
-
-        // PIN TOGGLE BUTTON
-        Rectangle {
-          width: 28
-          height: 28
-          radius: 6
-          color: hudWindow.isPinned
-            ? Qt.rgba(hudWindow.themeAccent.r, hudWindow.themeAccent.g, hudWindow.themeAccent.b, 0.25)
-            : (pinHover.containsMouse ? Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.12) : "transparent")
-          border.width: 1
-          border.color: hudWindow.isPinned
-            ? hudWindow.themeAccent : Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.18)
-
-          Text {
-            anchors.centerIn: parent
-            text: hudWindow.isPinned ? "󰐃" : "󰤱"
-            color: hudWindow.isPinned ? hudWindow.themeAccent : Commons.Color.foreground
-            font.family: Commons.Style.font.family
-            font.pixelSize: 14
-          }
-
-          MouseArea {
-            id: pinHover
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: {
-              if (hudWindow.pluginService) hudWindow.pluginService.togglePin()
-            }
+            Layout.preferredWidth: 1
+            name: modelData.name
+            glyph: modelData.glyph
+            plan: modelData.plan
+            signedIn: modelData.signedIn
+            note: modelData.note
+            primary: modelData.primary
+            secondary: modelData.secondary
+            tip: modelData.tip
           }
         }
       }
 
-      // SECTION 1: GITHUB COPILOT (PREMIUM REQUESTS)
-      ColumnLayout {
+      Txt {
         Layout.fillWidth: true
-        spacing: Commons.Style.space(6)
-
-        Text {
-          text: "GITHUB COPILOT"
-          color: Commons.Color.muted
-          font.family: Commons.Style.font.family
-          font.pixelSize: Commons.Style.font.caption
-          font.weight: Font.Bold
-          font.letterSpacing: 1
-        }
-
-        Rectangle {
-          Layout.fillWidth: true
-          implicitHeight: copilotCol.implicitHeight + Commons.Style.space(20)
-          radius: Commons.Style.space(8)
-          color: Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 0.70)
-          border.width: 1
-          border.color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.12)
-
-          ColumnLayout {
-            id: copilotCol
-            anchors.fill: parent
-            anchors.margins: Commons.Style.space(10)
-            spacing: Commons.Style.space(6)
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Commons.Style.space(8)
-
-              Text {
-                text: "󰊤"
-                color: (hudWindow.pluginService && hudWindow.pluginService.copilotData && hudWindow.pluginService.copilotData.status === "active") ? hudWindow.themeAccent : Commons.Color.urgent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.body
-              }
-
-              Text {
-                text: "GitHub Copilot"
-                color: Commons.Color.foreground
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.bodySmall
-                font.weight: Font.DemiBold
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-              }
-
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.copilotData ? String(hudWindow.pluginService.copilotData.quotaText || "") : ""
-                color: (hudWindow.pluginService && hudWindow.pluginService.copilotData && hudWindow.pluginService.copilotData.status === "active") ? hudWindow.themeAccent : Commons.Color.urgent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.weight: Font.Bold
-              }
-            }
-
-            RowLayout {
-              Layout.fillWidth: true
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.copilotData ? String(hudWindow.pluginService.copilotData.plan || "Copilot") : "Copilot"
-                color: hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                elide: Text.ElideRight
-                Layout.fillWidth: true
-              }
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.copilotData ? String(hudWindow.pluginService.copilotData.detail || "") : ""
-                color: Commons.Color.muted
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                elide: Text.ElideRight
-              }
-            }
-
-            Rectangle {
-              Layout.fillWidth: true
-              height: 4
-              radius: 2
-              color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.10)
-              clip: true
-
-              Rectangle {
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: Math.max(4, parent.width * (hudWindow.pluginService && hudWindow.pluginService.copilotData ? (Number(hudWindow.pluginService.copilotData.percent) / 100) : 0))
-                radius: 2
-                color: (hudWindow.pluginService && hudWindow.pluginService.copilotData && hudWindow.pluginService.copilotData.status === "active") ? hudWindow.themeAccent : Commons.Color.urgent
-              }
-            }
-          }
-        }
-      }
-
-      // SECTION 2: OPENAI CODEX LIMITS (5h & Weekly)
-      ColumnLayout {
-        Layout.fillWidth: true
-        spacing: Commons.Style.space(6)
-
-        Text {
-          text: "OPENAI CODEX LIMITS"
-          color: Commons.Color.muted
-          font.family: Commons.Style.font.family
-          font.pixelSize: Commons.Style.font.caption
-          font.weight: Font.Bold
-          font.letterSpacing: 1
-        }
-
-        Rectangle {
-          Layout.fillWidth: true
-          implicitHeight: codexCol.implicitHeight + Commons.Style.space(20)
-          radius: Commons.Style.space(8)
-          color: Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 0.70)
-          border.width: 1
-          border.color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.12)
-
-          ColumnLayout {
-            id: codexCol
-            anchors.fill: parent
-            anchors.margins: Commons.Style.space(10)
-            spacing: Commons.Style.space(8)
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Commons.Style.space(8)
-
-              Text {
-                text: "󰚩"
-                color: hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.body
-              }
-
-              Text {
-                text: "OpenAI Codex"
-                color: Commons.Color.foreground
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.bodySmall
-                font.weight: Font.DemiBold
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-              }
-
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.codexData ? String(hudWindow.pluginService.codexData.plan || "ChatGPT Plus") : "ChatGPT Plus"
-                color: hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.weight: Font.Bold
-              }
-            }
-
-            // 5-Hour Limit Bar
-            ColumnLayout {
-              Layout.fillWidth: true
-              spacing: 2
-
-              RowLayout {
-                Layout.fillWidth: true
-                Text {
-                  text: "5-Hour Limit Window"
-                  color: Commons.Color.muted
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  Layout.fillWidth: true
-                  elide: Text.ElideRight
-                }
-                Text {
-                  text: hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.fiveHour ? String(hudWindow.pluginService.codexData.fiveHour.text || "") : ""
-                  color: (hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.fiveHour && hudWindow.pluginService.codexData.fiveHour.status === "exhausted") ? Commons.Color.urgent : hudWindow.themeAccent
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  font.weight: Font.Bold
-                }
-              }
-
-              Rectangle {
-                Layout.fillWidth: true
-                height: 4
-                radius: 2
-                color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.10)
-                clip: true
-
-                Rectangle {
-                  anchors.left: parent.left
-                  anchors.top: parent.top
-                  anchors.bottom: parent.bottom
-                  width: Math.max(4, parent.width * (hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.fiveHour ? (Number(hudWindow.pluginService.codexData.fiveHour.percent) / 100) : 0))
-                  radius: 2
-                  color: (hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.fiveHour && hudWindow.pluginService.codexData.fiveHour.status === "exhausted") ? Commons.Color.urgent : hudWindow.themeAccent
-                }
-              }
-            }
-
-            // Weekly Limit Bar
-            ColumnLayout {
-              Layout.fillWidth: true
-              spacing: 2
-
-              RowLayout {
-                Layout.fillWidth: true
-                Text {
-                  text: "Weekly Rolling Limit"
-                  color: Commons.Color.muted
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  Layout.fillWidth: true
-                  elide: Text.ElideRight
-                }
-                Text {
-                  text: hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.weekly ? String(hudWindow.pluginService.codexData.weekly.text || "") : ""
-                  color: (hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.weekly && hudWindow.pluginService.codexData.weekly.status === "exhausted") ? Commons.Color.urgent : hudWindow.themeAccent
-                  font.family: Commons.Style.font.family
-                  font.pixelSize: Commons.Style.font.caption
-                  font.weight: Font.Bold
-                }
-              }
-
-              Rectangle {
-                Layout.fillWidth: true
-                height: 4
-                radius: 2
-                color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.10)
-                clip: true
-
-                Rectangle {
-                  anchors.left: parent.left
-                  anchors.top: parent.top
-                  anchors.bottom: parent.bottom
-                  width: Math.max(4, parent.width * (hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.weekly ? (Number(hudWindow.pluginService.codexData.weekly.percent) / 100) : 0))
-                  radius: 2
-                  color: (hudWindow.pluginService && hudWindow.pluginService.codexData && hudWindow.pluginService.codexData.weekly && hudWindow.pluginService.codexData.weekly.status === "exhausted") ? Commons.Color.urgent : hudWindow.themeAccent
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // SECTION 3: CLAUDE CODE LIMITS (5h session & weekly)
-      ColumnLayout {
-        Layout.fillWidth: true
-        spacing: Commons.Style.space(6)
-
-        Text {
-          text: "CLAUDE CODE LIMITS"
-          color: Commons.Color.muted
-          font.family: Commons.Style.font.family
-          font.pixelSize: Commons.Style.font.caption
-          font.weight: Font.Bold
-          font.letterSpacing: 1
-        }
-
-        Rectangle {
-          Layout.fillWidth: true
-          implicitHeight: claudeCol.implicitHeight + Commons.Style.space(20)
-          radius: Commons.Style.space(8)
-          color: Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 0.70)
-          border.width: 1
-          border.color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.12)
-
-          ColumnLayout {
-            id: claudeCol
-            anchors.fill: parent
-            anchors.margins: Commons.Style.space(10)
-            spacing: Commons.Style.space(8)
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Commons.Style.space(8)
-
-              Text {
-                text: "󰧑"
-                color: hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.body
-              }
-
-              Text {
-                text: "Claude Code"
-                color: Commons.Color.foreground
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.bodySmall
-                font.weight: Font.DemiBold
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-              }
-
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.claudeData ? String(hudWindow.pluginService.claudeData.plan || "") : ""
-                color: hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.weight: Font.Bold
-              }
-            }
-
-            LimitWindow {
-              accent: hudWindow.themeAccent
-              windowData: hudWindow.pluginService && hudWindow.pluginService.claudeData ? hudWindow.pluginService.claudeData.session : null
-            }
-
-            LimitWindow {
-              accent: hudWindow.themeAccent
-              windowData: hudWindow.pluginService && hudWindow.pluginService.claudeData ? hudWindow.pluginService.claudeData.weekly : null
-            }
-          }
-        }
-      }
-
-      // SECTION 4: GOOGLE ANTIGRAVITY (CLI SIGN-IN)
-      ColumnLayout {
-        Layout.fillWidth: true
-        spacing: Commons.Style.space(6)
-
-        RowLayout {
-          Layout.fillWidth: true
-          Text {
-            text: "ANTIGRAVITY"
-            color: Commons.Color.muted
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.caption
-            font.weight: Font.Bold
-            font.letterSpacing: 1
-          }
-          Item { Layout.fillWidth: true }
-          Text {
-            text: hudWindow.pluginService && hudWindow.pluginService.antigravityProData ? String(hudWindow.pluginService.antigravityProData.account || "") : ""
-            color: hudWindow.themeAccent
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.caption
-            font.weight: Font.Bold
-            elide: Text.ElideMiddle
-            Layout.maximumWidth: Commons.Style.space(200)
-          }
-        }
-
-        Rectangle {
-          Layout.fillWidth: true
-          implicitHeight: agCol.implicitHeight + Commons.Style.space(20)
-          radius: Commons.Style.space(8)
-          color: Qt.rgba(Commons.Color.background.r, Commons.Color.background.g, Commons.Color.background.b, 0.70)
-          border.width: 1
-          border.color: Qt.rgba(hudWindow.themeAccent.r, hudWindow.themeAccent.g, hudWindow.themeAccent.b, 0.3)
-
-          ColumnLayout {
-            id: agCol
-            anchors.fill: parent
-            anchors.margins: Commons.Style.space(10)
-            spacing: Commons.Style.space(6)
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Commons.Style.space(8)
-
-              Text {
-                text: "󰊭"
-                color: (hudWindow.pluginService && hudWindow.pluginService.antigravityProData && hudWindow.pluginService.antigravityProData.status === "exhausted") ? Commons.Color.urgent : hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.body
-              }
-
-              Text {
-                text: "Gemini"
-                color: Commons.Color.foreground
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.bodySmall
-                font.weight: Font.DemiBold
-                Layout.fillWidth: true
-                elide: Text.ElideRight
-              }
-
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.antigravityProData ? String(hudWindow.pluginService.antigravityProData.quotaText || "") : ""
-                color: (hudWindow.pluginService && hudWindow.pluginService.antigravityProData && hudWindow.pluginService.antigravityProData.status === "exhausted") ? Commons.Color.urgent : hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                font.weight: Font.Bold
-              }
-            }
-
-            RowLayout {
-              Layout.fillWidth: true
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.antigravityProData ? String(hudWindow.pluginService.antigravityProData.tier || "") : ""
-                color: hudWindow.themeAccent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                elide: Text.ElideRight
-                Layout.fillWidth: true
-              }
-              Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.antigravityProData ? String(hudWindow.pluginService.antigravityProData.detail || "") : ""
-                color: Commons.Color.muted
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                elide: Text.ElideRight
-              }
-            }
-
-            Rectangle {
-              Layout.fillWidth: true
-              height: 4
-              radius: 2
-              color: Qt.rgba(Commons.Color.foreground.r, Commons.Color.foreground.g, Commons.Color.foreground.b, 0.10)
-              clip: true
-
-              Rectangle {
-                anchors.left: parent.left
-                anchors.top: parent.top
-                anchors.bottom: parent.bottom
-                width: Math.max(4, parent.width * (hudWindow.pluginService && hudWindow.pluginService.antigravityProData ? (Number(hudWindow.pluginService.antigravityProData.percent) / 100) : 0))
-                radius: 2
-                color: (hudWindow.pluginService && hudWindow.pluginService.antigravityProData && hudWindow.pluginService.antigravityProData.status === "exhausted") ? Commons.Color.urgent : hudWindow.themeAccent
-              }
-            }
-          }
-        }
-      }
-
-      // Footer: Last updated
-      Text {
-        Layout.alignment: Qt.AlignRight
-        text: hudWindow.pluginService && hudWindow.pluginService.lastUpdatedText.length > 0
-          ? ("Updated " + hudWindow.pluginService.lastUpdatedText) : ""
-        color: Commons.Color.muted
-        font.family: Commons.Style.font.family
-        font.pixelSize: Commons.Style.font.caption
+        text: "Ring: 5-hour window left · bar: week left"
+        font.pixelSize: g.caption
+        color: g.alpha(g.fg, 0.45)
+        horizontalAlignment: Text.AlignHCenter
       }
     }
   }
