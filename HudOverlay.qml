@@ -191,7 +191,7 @@ PanelWindow {
           spacing: 1
 
           Text {
-            text: "OmniRoute Quota Telemetry"
+            text: "AI Quota Telemetry"
             color: Commons.Color.foreground
             font.family: Commons.Style.font.family
             font.pixelSize: Commons.Style.font.body
@@ -201,7 +201,7 @@ PanelWindow {
           }
 
           Text {
-            text: hudWindow.pluginService ? (hudWindow.pluginService.totalActive + " active providers") : "Connecting…"
+            text: hudWindow.pluginService ? (hudWindow.pluginService.totalActive + " signed-in providers") : "Connecting…"
             color: Commons.Color.muted
             font.family: Commons.Style.font.family
             font.pixelSize: Commons.Style.font.caption
@@ -358,7 +358,7 @@ PanelWindow {
             RowLayout {
               Layout.fillWidth: true
               Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.copilotData ? String(hudWindow.pluginService.copilotData.plan || "Business Seat Quota") : "Business Seat Quota"
+                text: hudWindow.pluginService && hudWindow.pluginService.copilotData ? String(hudWindow.pluginService.copilotData.plan || "Copilot") : "Copilot"
                 color: hudWindow.themeAccent
                 font.family: Commons.Style.font.family
                 font.pixelSize: Commons.Style.font.caption
@@ -366,7 +366,7 @@ PanelWindow {
                 Layout.fillWidth: true
               }
               Text {
-                text: hudWindow.pluginService && hudWindow.pluginService.copilotData ? String(hudWindow.pluginService.copilotData.detail || "Seat License Active") : "Seat License Active"
+                text: hudWindow.pluginService && hudWindow.pluginService.copilotData ? String(hudWindow.pluginService.copilotData.detail || "") : ""
                 color: Commons.Color.muted
                 font.family: Commons.Style.font.family
                 font.pixelSize: Commons.Style.font.caption
@@ -610,7 +610,7 @@ PanelWindow {
         }
       }
 
-      // SECTION 4: GOOGLE ANTIGRAVITY (PRO ACCOUNT ONLY)
+      // SECTION 4: GOOGLE ANTIGRAVITY (CLI SIGN-IN)
       ColumnLayout {
         Layout.fillWidth: true
         spacing: Commons.Style.space(6)
@@ -618,7 +618,7 @@ PanelWindow {
         RowLayout {
           Layout.fillWidth: true
           Text {
-            text: "ANTIGRAVITY (PRO ACCOUNT)"
+            text: "ANTIGRAVITY"
             color: Commons.Color.muted
             font.family: Commons.Style.font.family
             font.pixelSize: Commons.Style.font.caption
@@ -627,11 +627,13 @@ PanelWindow {
           }
           Item { Layout.fillWidth: true }
           Text {
-            text: "Google AI Pro"
+            text: hudWindow.pluginService && hudWindow.pluginService.antigravityProData ? String(hudWindow.pluginService.antigravityProData.account || "") : ""
             color: hudWindow.themeAccent
             font.family: Commons.Style.font.family
             font.pixelSize: Commons.Style.font.caption
             font.weight: Font.Bold
+            elide: Text.ElideMiddle
+            Layout.maximumWidth: Commons.Style.space(200)
           }
         }
 
@@ -661,7 +663,7 @@ PanelWindow {
               }
 
               Text {
-                text: "Gemini (Google AI Pro)"
+                text: "Gemini"
                 color: Commons.Color.foreground
                 font.family: Commons.Style.font.family
                 font.pixelSize: Commons.Style.font.bodySmall
@@ -682,7 +684,7 @@ PanelWindow {
             RowLayout {
               Layout.fillWidth: true
               Text {
-                text: "Google AI Pro Tier"
+                text: hudWindow.pluginService && hudWindow.pluginService.antigravityProData ? String(hudWindow.pluginService.antigravityProData.tier || "") : ""
                 color: hudWindow.themeAccent
                 font.family: Commons.Style.font.family
                 font.pixelSize: Commons.Style.font.caption
