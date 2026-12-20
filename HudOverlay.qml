@@ -47,7 +47,8 @@ PanelWindow {
   color: "transparent"
 
   WlrLayershell.namespace: "omniroute-quota-hud"
-  WlrLayershell.layer: isPinned ? WlrLayer.Overlay : WlrLayer.Bottom
+  StayClickable { id: stay }
+  WlrLayershell.layer: isPinned ? WlrLayer.Overlay : stay.hopping ? WlrLayer.Background : WlrLayer.Bottom
   WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
   exclusionMode: ExclusionMode.Ignore
 
@@ -94,7 +95,6 @@ PanelWindow {
       stale: text.indexOf("last known") >= 0
     }
   }
-  function shortWindow(w) { return w ? Object.assign({}, w, {reset: w.short}) : null }
   readonly property var svc: pluginService
   readonly property var providers: {
     let s = svc || {}
@@ -104,23 +104,23 @@ PanelWindow {
     out.push({
       name: "Copilot", glyph: "󰊤", plan: String(cp.plan || "").replace(/^Copilot /, ""),
       signedIn: !!cpLive, note: String(cp.detail || "Not signed in"),
-      primary: cpLive ? {label: "month", percent: Number(cp.percent), status: cp.status,
+      primary: cpLive ? {label: "Monthly", percent: Number(cp.percent), status: cp.status,
                          reset: String(cp.detail || "").split(" · ").slice(1).join(" · "), stale: String(cp.detail || "").indexOf("last known") >= 0} : null,
       secondary: null, tip: String(cp.detail || "")
     })
     let cx = s.codexData || {}
-    let cxPrimary = win(cx.fiveHour, "5 hours")
+    let cxPrimary = win(cx.fiveHour, "5-hour")
     out.push({
       name: "Codex", glyph: "󰚩", plan: String(cx.plan || "").replace(/^ChatGPT /, ""),
       signedIn: !!(cxPrimary && cxPrimary.percent !== null), note: cx.fiveHour ? String(cx.fiveHour.resetIn || "Not signed in") : "Not signed in",
-      primary: cxPrimary, secondary: shortWindow(win(cx.weekly, "Weekly")), tip: ""
+      primary: cxPrimary, secondary: win(cx.weekly, "Weekly"), tip: ""
     })
     let cl = s.claudeData || {}
-    let clPrimary = win(cl.session, "5 hours")
+    let clPrimary = win(cl.session, "5-hour")
     out.push({
       name: "Claude", glyph: "󰧑", plan: String(cl.plan || "").replace(/^Claude /, ""),
       signedIn: !!(clPrimary && clPrimary.percent !== null), note: cl.session ? String(cl.session.resetIn || "Not signed in") : "Not signed in",
-      primary: clPrimary, secondary: shortWindow(win(cl.weekly, "Weekly")), tip: ""
+      primary: clPrimary, secondary: win(cl.weekly, "Weekly"), tip: ""
     })
     let ag = s.antigravityProData || {}
     let models = ag.models || []
@@ -134,7 +134,7 @@ PanelWindow {
     out.push({
       name: "Gemini", glyph: "󰊭", plan: String(ag.tier || "") === "Gemini" ? "" : String(ag.tier || ""),
       signedIn: !!session, note: String(ag.detail || "Not signed in"),
-      primary: agWin(session, "5 hours"), secondary: shortWindow(agWin(weekly, "Weekly")),
+      primary: agWin(session, "5-hour"), secondary: agWin(weekly, "Weekly"),
       tip: ag.account ? "Antigravity · " + ag.account : ""
     })
     return out
@@ -169,7 +169,7 @@ PanelWindow {
     clip: true
 
     Behavior on x {
-      NumberAnimation { duration: 320; easing.type: Easing.OutCubic }
+      NumberAnimation { duration: g.duration(320); easing.type: Easing.OutCubic }
     }
 
     MouseArea {
@@ -202,8 +202,8 @@ PanelWindow {
           Txt { Layout.fillWidth: true; text: "Agent limits"; font.pixelSize: g.title; font.weight: Font.Bold }
           Txt {
             Layout.fillWidth: true
-            text: (hudWindow.svc ? hudWindow.svc.totalActive + " signed in" : "Reading…")
-              + (hudWindow.svc && hudWindow.svc.lastUpdatedText ? " · " + hudWindow.svc.lastUpdatedText.slice(0, 5) : "")
+            text: !hudWindow.svc ? "Reading…"
+              : "Showing % left" + (hudWindow.svc.lastUpdatedText ? " · " + hudWindow.svc.lastUpdatedText.slice(0, 5) : "")
             font.pixelSize: g.caption
             color: g.quiet
           }
@@ -227,17 +227,15 @@ PanelWindow {
         }
       }
 
-      GridLayout {
+      // One row per provider; every value is what is left of that window.
+      ColumnLayout {
         Layout.fillWidth: true
-        columns: 2
-        columnSpacing: 12
-        rowSpacing: 12
+        spacing: 10
         Repeater {
           model: hudWindow.providers
           ProviderCard {
             required property var modelData
             Layout.fillWidth: true
-            Layout.preferredWidth: 1
             name: modelData.name
             glyph: modelData.glyph
             plan: modelData.plan
@@ -248,14 +246,6 @@ PanelWindow {
             tip: modelData.tip
           }
         }
-      }
-
-      Txt {
-        Layout.fillWidth: true
-        text: "Ring: 5-hour window left · bar: week left"
-        font.pixelSize: g.caption
-        color: g.alpha(g.fg, 0.45)
-        horizontalAlignment: Text.AlignHCenter
       }
     }
   }
@@ -272,7 +262,7 @@ PanelWindow {
     z: 90
 
     Behavior on opacity {
-      NumberAnimation { duration: 200 }
+      NumberAnimation { duration: g.duration(200) }
     }
   }
 }
