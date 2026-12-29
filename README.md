@@ -1,6 +1,6 @@
 # AI Quota Widget for Omarchy
 
-Live AI plan limits HUD widget pinned to monitor DP-4. The numbers come from Omarchy's own agent usage collectors, the commands its built-in agents panel reads. The plugin ID and file names keep their original `omniroute-quota` spelling so existing installs, settings and state carry over; no OmniRoute server is used.
+Live AI plan limits HUD widget pinned to the monitor named by `targetScreen` in `~/.config/omarchy/omniroute-quota.json` (second screen, then first, when it is absent). Changes apply without a shell restart. The numbers come from Omarchy's own agent usage collectors, the commands its built-in agents panel reads. The plugin ID and file names keep their original `omniroute-quota` spelling so existing installs, settings and state carry over; no OmniRoute server is used.
 
 ## Sources
 
